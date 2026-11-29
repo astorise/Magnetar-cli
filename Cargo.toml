@@ -1,0 +1,20 @@
+[package]
+name = "magnetar-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "First-party client/workspace/agent runtime around Magnetar inference (magnetar-cli inference boundary)."
+repository = "https://github.com/astorise/Magnetar-cli"
+publish = false
+
+[dependencies]
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
+magnetar-roadmap-contracts = { git = "https://github.com/astorise/Magnetar", branch = "main" }
+magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "c860c85702af9c346074f17a584d700f6affd9b5" }
+
+[patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
+magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "29f489db2cbff784a3e3f12ac2986e368af5aed5" }
+
+[patch."https://github.com/astorise/Magnetar-format-safetensors"]
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }

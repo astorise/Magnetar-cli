@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    name: quality / cli boundary
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test magnetar-cli
+        run: cargo test --locked --all-targets --all-features
+      - name: Source guard -- local file loading never uses fixture manifest path
+        shell: bash
+        run: |
+          set -euo pipefail
+          local_file_fn="$(awk '/^fn cmd_model_load_local_file/,/^}/' src/commands.rs)"
+          if grep -qE 'fixture_model_manifest|"qwen-test"' <<< "$local_file_fn"; then
+            echo "::error file=src/commands.rs::cmd_model_load_local_file must not call fixture_model_manifest or require the literal qwen-test model reference"
+            exit 1
+          fi
+      - name: Source guard -- CLI never references removed runtime bypasses
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rnE 'e2e_conformance|run_first_native_fixture_generation|RuntimeModelExecutionEngine|RuntimeModelExecutionStep::new|\.model_execution_engine\(' src/; then
+            echo "::error::magnetar-cli must not reference removed runtime bypass symbols"
+            exit 1
+          fi
