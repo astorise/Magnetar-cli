@@ -957,7 +957,7 @@ dependencies = [
 [[package]]
 name = "magnetar-loader-huggingface"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar-loader-HuggingFace?rev=532aaac88beed7bce30f8f4cb1b17c96151293b3#532aaac88beed7bce30f8f4cb1b17c96151293b3"
+source = "git+https://github.com/astorise/Magnetar-loader-HuggingFace?rev=efbd3a79ed8ec6cb8cb292a3c5e397f5c48ebbec#efbd3a79ed8ec6cb8cb292a3c5e397f5c48ebbec"
 dependencies = [
  "magnetar-format-safetensors",
  "magnetar-runtime",

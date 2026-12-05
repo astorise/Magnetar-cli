@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
 magnetar-roadmap-contracts = { git = "https://github.com/astorise/Magnetar", branch = "main" }
-magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "532aaac88beed7bce30f8f4cb1b17c96151293b3" }
+magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "efbd3a79ed8ec6cb8cb292a3c5e397f5c48ebbec" }
 
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
