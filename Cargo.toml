@@ -14,7 +14,7 @@ magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-load
 
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
-magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "29f489db2cbff784a3e3f12ac2986e368af5aed5" }
+magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", branch = "main" }
 
 [patch."https://github.com/astorise/Magnetar-format-safetensors"]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
