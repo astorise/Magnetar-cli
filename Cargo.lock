@@ -1073,7 +1073,6 @@ name = "magnetar-cli"
 version = "0.1.0"
 dependencies = [
  "magnetar-loader-huggingface",
- "magnetar-roadmap-contracts",
  "magnetar-runtime",
 ]
 
@@ -1169,14 +1168,6 @@ dependencies = [
  "magnetar-core",
  "magnetar-graph",
  "magnetar-kernel",
-]
-
-[[package]]
-name = "magnetar-roadmap-contracts"
-version = "0.1.0"
-source = "git+https://github.com/astorise/Magnetar?rev=d8a7831452757ccfdeaed73aa4c44f5020c0713f#d8a7831452757ccfdeaed73aa4c44f5020c0713f"
-dependencies = [
- "magnetar-runtime",
 ]
 
 [[package]]
