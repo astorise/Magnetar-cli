@@ -14,7 +14,6 @@
 //! function that returns a `String` instead of printing directly, so
 //! redaction can be asserted in tests without capturing real stdout.
 
-use magnetar_roadmap_contracts::release_packaging::ReleaseBinaryVersionReport;
 use magnetar_runtime::{CliBoundaryError, DeviceMetadata, InferenceApiObserver, ProviderMetadata};
 
 /// Prints a [`CliBoundaryError`] to stderr via its `Display` impl only --
@@ -187,9 +186,32 @@ CLI/Runtime authority boundary this binary implements."#
     );
 }
 
-/// `magnetar version`. Prints the release binary version report defined by
-/// `magnetar_roadmap_contracts::release_packaging` (see
-/// `openspec/changes/define-release-packaging-and-versioning-policy`):
+/// WIT contract package name and version reported by `magnetar version`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WitContractVersion {
+    pub name: &'static str,
+    pub version: &'static str,
+}
+
+/// CLI-local version report rendered by `magnetar version` / `--version` /
+/// `-V` (see `openspec/changes/define-release-packaging-and-versioning-policy`).
+///
+/// Owned by `magnetar-cli` so the binary does not depend on unpublished
+/// internal roadmap contract crates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseBinaryVersionReport {
+    pub binary_version: String,
+    pub runtime_crate_version: String,
+    pub openspec_baseline_version: String,
+    pub wit_contract_versions: Vec<WitContractVersion>,
+    pub enabled_feature_flags: Vec<String>,
+    pub build_profile: String,
+    pub commit_hash: Option<String>,
+    pub conformance_suite_version: Option<String>,
+}
+
+/// `magnetar version`. Prints the CLI-local release binary version report
+/// (see `openspec/changes/define-release-packaging-and-versioning-policy`):
 /// binary version, Runtime crate version, OpenSpec baseline version, WIT
 /// contract versions, enabled feature flags, build profile, commit hash
 /// where available, and conformance suite version where available.
@@ -352,5 +374,65 @@ mod tests {
         // print_generation_observations itself only prints -- exercised
         // here to prove it does not panic over a real observation trail.
         print_generation_observations(&observer);
+    }
+
+    #[test]
+    fn render_version_preserves_exact_output_format() {
+        let report = ReleaseBinaryVersionReport {
+            binary_version: "0.1.0".into(),
+            runtime_crate_version: "0.1.2".into(),
+            openspec_baseline_version: "0.1.0".into(),
+            wit_contract_versions: vec![
+                WitContractVersion {
+                    name: "magnetar:compute",
+                    version: "2.0.0",
+                },
+                WitContractVersion {
+                    name: "magnetar:observability",
+                    version: "1.0.0",
+                },
+            ],
+            enabled_feature_flags: Vec::new(),
+            build_profile: "debug".into(),
+            commit_hash: None,
+            conformance_suite_version: Some("0.1.0".into()),
+        };
+        assert_eq!(
+            render_version(&report),
+            concat!(
+                "magnetar 0.1.0\n",
+                "  runtime crate version:  0.1.2\n",
+                "  openspec baseline:      0.1.0\n",
+                "  build profile:          debug\n",
+                "  commit hash:            unavailable\n",
+                "  conformance suite:      0.1.0\n",
+                "  wit contracts:\n",
+                "    magnetar:compute@2.0.0\n",
+                "    magnetar:observability@1.0.0\n",
+                "  enabled feature flags:\n",
+                "    (none)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn render_version_renders_optional_fields_and_feature_flags() {
+        let report = ReleaseBinaryVersionReport {
+            binary_version: "0.1.0".into(),
+            runtime_crate_version: "0.1.2".into(),
+            openspec_baseline_version: "0.1.0".into(),
+            wit_contract_versions: vec![WitContractVersion {
+                name: "magnetar:compute",
+                version: "2.0.0",
+            }],
+            enabled_feature_flags: vec!["flag-a".into(), "flag-b".into()],
+            build_profile: "release".into(),
+            commit_hash: Some("deadbeef".into()),
+            conformance_suite_version: None,
+        };
+        let rendered = render_version(&report);
+        assert!(rendered.contains("  commit hash:            deadbeef\n"));
+        assert!(rendered.contains("  conformance suite:      unavailable\n"));
+        assert!(rendered.contains("  enabled feature flags:\n    flag-a\n    flag-b\n"));
     }
 }

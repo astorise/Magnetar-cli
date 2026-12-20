@@ -22,15 +22,13 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use magnetar_loader_huggingface::HuggingFaceIngestor;
-use magnetar_roadmap_contracts::release_packaging::{
-    ReleaseVersion, build_release_binary_version_report,
-};
 use magnetar_runtime::{
-    CliBoundaryError, InferenceApiError, ModelArtifactSource, ModelInstanceId,
-    ModelInstanceUnloadPolicy, ModelLoadingApiRequest, ModelLoadingCoordinator,
+    CliBoundaryError, InferenceApiError, MAGNETAR_RUNTIME_VERSION, ModelArtifactSource,
+    ModelInstanceId, ModelInstanceUnloadPolicy, ModelLoadingApiRequest, ModelLoadingCoordinator,
     ModelLoadingRequest, ModelLoadingRequestId, ModelRef, ModelRegistry, ModelResolutionRequest,
-    ProductionModelArtifactIngestor, ProductionModelSource, ReferenceCpuProvider, Runtime,
-    load_model, load_production_model_instance, unload_model_instance,
+    PROVIDER_CONFORMANCE_SUITE_VERSION, ProductionModelArtifactIngestor, ProductionModelSource,
+    ReferenceCpuProvider, Runtime, load_model, load_production_model_instance,
+    unload_model_instance,
 };
 
 use crate::observability::{CliObservationKind, CliObserver};
@@ -949,10 +947,68 @@ fn cmd_devices() -> Result<(), CliBoundaryError> {
     Ok(())
 }
 
+/// CLI-local OpenSpec release-packaging baseline version reported by
+/// `magnetar version`. Matches the release packaging policy baseline without
+/// depending on unpublished internal roadmap contract crates.
+const OPENSPEC_BASELINE_VERSION: &str = "0.1.0";
+
+/// Explicit `major.minor.patch` semantic version parsed from Cargo metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReleaseVersion {
+    major: u64,
+    minor: u64,
+    patch: u64,
+}
+
+impl ReleaseVersion {
+    const fn new(major: u64, minor: u64, patch: u64) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+}
+
+impl std::fmt::Display for ReleaseVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Builds the CLI-local release binary version report printed by
+/// `magnetar version` / `--version` / `-V` (see
+/// `openspec/changes/define-release-packaging-and-versioning-policy`).
+fn build_release_binary_version_report(
+    binary_version: ReleaseVersion,
+    enabled_feature_flags: Vec<String>,
+    build_profile: impl Into<String>,
+    commit_hash: Option<String>,
+) -> render::ReleaseBinaryVersionReport {
+    render::ReleaseBinaryVersionReport {
+        binary_version: binary_version.to_string(),
+        runtime_crate_version: MAGNETAR_RUNTIME_VERSION.to_string(),
+        openspec_baseline_version: OPENSPEC_BASELINE_VERSION.to_string(),
+        wit_contract_versions: vec![
+            render::WitContractVersion {
+                name: "magnetar:compute",
+                version: "2.0.0",
+            },
+            render::WitContractVersion {
+                name: "magnetar:observability",
+                version: "1.0.0",
+            },
+        ],
+        enabled_feature_flags,
+        build_profile: build_profile.into(),
+        commit_hash,
+        conformance_suite_version: Some(PROVIDER_CONFORMANCE_SUITE_VERSION.to_string()),
+    }
+}
+
 /// `magnetar version` / `magnetar --version` / `magnetar -V`. Builds and
-/// prints the release binary version report defined by
-/// `magnetar_roadmap_contracts::release_packaging::build_release_binary_version_report`
-/// (see `openspec/changes/define-release-packaging-and-versioning-policy`).
+/// prints the CLI-local release binary version report (see
+/// `openspec/changes/define-release-packaging-and-versioning-policy`).
 /// `magnetar-cli`'s own crate version (`env!("CARGO_PKG_VERSION")`) is the
 /// binary version; the build profile is derived from `debug_assertions`
 /// since this CLI has no separate release-automation step yet; no feature
@@ -1424,5 +1480,35 @@ mod tests {
         let mut observer = CliObserver::new();
         let error = cmd_chat(&[], &mut observer).unwrap_err();
         assert!(matches!(error, CliBoundaryError::CliCommandInvalid { .. }));
+    }
+
+    #[test]
+    fn build_release_binary_version_report_matches_cli_contract() {
+        let version = parse_release_version("1.2.3");
+        let report =
+            build_release_binary_version_report(version, Vec::new(), "release", Some("abc".into()));
+        assert_eq!(report.binary_version, "1.2.3");
+        assert_eq!(report.runtime_crate_version, MAGNETAR_RUNTIME_VERSION);
+        assert_eq!(report.openspec_baseline_version, "0.1.0");
+        assert_eq!(report.build_profile, "release");
+        assert_eq!(report.commit_hash.as_deref(), Some("abc"));
+        assert_eq!(
+            report.conformance_suite_version.as_deref(),
+            Some(PROVIDER_CONFORMANCE_SUITE_VERSION)
+        );
+        assert_eq!(
+            report.wit_contract_versions,
+            vec![
+                render::WitContractVersion {
+                    name: "magnetar:compute",
+                    version: "2.0.0",
+                },
+                render::WitContractVersion {
+                    name: "magnetar:observability",
+                    version: "1.0.0",
+                },
+            ]
+        );
+        assert!(report.enabled_feature_flags.is_empty());
     }
 }
