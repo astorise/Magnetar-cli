@@ -8,12 +8,12 @@ repository = "https://github.com/astorise/Magnetar-cli"
 publish = false
 
 [dependencies]
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "6bb1202b3f718dd1d785f7fc141fea38648eef07" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "65b705987e0e5c012ead900126346204b206c4a8" }
 magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "5441a2aa99a12e4f4ef3183c7fdd92cf93cce918" }
 
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "6bb1202b3f718dd1d785f7fc141fea38648eef07" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "65b705987e0e5c012ead900126346204b206c4a8" }
 magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "5a2a85eb8538c87143d7bb4cfb865b2d66a792e4" }
 
 [patch."https://github.com/astorise/Magnetar-format-safetensors"]
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "6bb1202b3f718dd1d785f7fc141fea38648eef07" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "65b705987e0e5c012ead900126346204b206c4a8" }
