@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "6bb1202b3f718dd1d785f7fc141fea38648eef07" }
-magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "983b26a09dfdaf5fdf0a3d67ab5d10ca1a040e49" }
+magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "5441a2aa99a12e4f4ef3183c7fdd92cf93cce918" }
 
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "6bb1202b3f718dd1d785f7fc141fea38648eef07" }
