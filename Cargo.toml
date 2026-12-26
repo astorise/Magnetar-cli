@@ -8,7 +8,7 @@ repository = "https://github.com/astorise/Magnetar-cli"
 publish = false
 
 [dependencies]
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "65b705987e0e5c012ead900126346204b206c4a8" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "770904e3dd175a65476857bf1d45ede8b87cd8b4" }
 magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "5441a2aa99a12e4f4ef3183c7fdd92cf93cce918" }
 
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
