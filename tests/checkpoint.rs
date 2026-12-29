@@ -215,6 +215,32 @@ fn the_checkpoint_s_end_token_ends_the_answer() {
     }
 }
 
+/// The model's first two tokens are made the two bytes of `é`: they print as
+/// one character, and the first one alone as a replacement character.
+#[test]
+fn a_character_of_several_tokens_prints_whole() {
+    let model = Model::new("character");
+    let answer = |tokens| {
+        let run = ["run", model.path(), "--max-tokens", tokens, "hi"];
+        output(&run, "").trim_end_matches('\n').to_string()
+    };
+    let (one, two) = (answer("1"), answer("2"));
+    let second = two.strip_prefix(&one).unwrap();
+    assert!(one != second && ![&one, second].contains(&"hi"));
+
+    let path = model.0.join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let vocabulary = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    for (token, byte) in [(one.as_str(), "<0xC3>"), (second, "<0xA9>")] {
+        let id = vocabulary.remove(token).unwrap();
+        vocabulary.insert(byte.into(), id);
+    }
+    tokenizer["decoder"] = json!({"type": "ByteFallback"});
+    fs::write(path, tokenizer.to_string()).unwrap();
+
+    assert_eq!((answer("2"), answer("1")), ("é".into(), "\u{FFFD}".into()));
+}
+
 /// The second turn of a chat gets the whole conversation.
 #[test]
 fn a_chat_sends_the_conversation() {

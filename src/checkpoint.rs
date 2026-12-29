@@ -218,7 +218,6 @@ impl Checkpoint {
         max_tokens: usize,
         write: &mut dyn FnMut(&str) -> std::io::Result<()>,
     ) -> Result<Answer, CliBoundaryError> {
-        let mut written = String::new();
         let mut failed = None;
         let outcome = self.model.generate_streaming(
             ProductionGenerationRequest {
@@ -238,25 +237,20 @@ impl Checkpoint {
                 .as_ref()
                 .map(|template| template as &dyn ChatTemplateFormatter),
             &mut |event| {
-                if let GenerationStreamEvent::Token {
-                    text_delta: Some(text),
-                    ..
-                } = event
-                {
-                    written.push_str(&text);
-                    if let Err(error) = write(&text) {
-                        failed = Some(error);
-                        return ControlFlow::Break(());
-                    }
+                // The last event has the text that no token completed. It comes
+                // after a break too.
+                let (GenerationStreamEvent::Token { text_delta, .. }
+                | GenerationStreamEvent::Finished { text_delta, .. }) = event;
+                if let (None, Some(text)) = (&failed, text_delta) {
+                    failed = write(&text).err();
                 }
-                ControlFlow::Continue(())
+                if failed.is_some() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
             },
         )?;
-        if failed.is_none() {
-            // What the decoder was still holding, such as half a character.
-            let rest = outcome.text.strip_prefix(&written).unwrap_or_default();
-            failed = write(rest).err();
-        }
         if let Some(error) = failed {
             return Err(CliBoundaryError::CliStreamInterrupted {
                 reason: error.to_string(),

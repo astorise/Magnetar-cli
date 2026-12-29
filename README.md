@@ -26,8 +26,6 @@ magnetar-cli chat ./qwen2.5-0.5b-instruct
 - Each command loads the model again, in several seconds. [Magnetar-server](https://github.com/astorise/Magnetar-server) keeps it in memory.
 - `qwen-test` is a tiny model built into the program. It only proves that the Runtime works.
 
-Known defect: a character that takes several tokens, such as an emoji, can print as `�`. The fix is [Magnetar#793](https://github.com/astorise/Magnetar/pull/793).
-
 ## Updating Magnetar
 
 Move these together, in one change: every `rev` of `Cargo.toml` (those of Magnetar are all the same commit, and its modules are at the commits of its `repositories.lock`), and `fixtures/qwen-real.component.wasm*`, copied from `magnetar-runtime/fixtures/components` of that commit. The Runtime accepts one Qwen Component, by digest.
