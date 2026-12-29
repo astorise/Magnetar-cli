@@ -10,7 +10,7 @@
 //! that workflow -- the loop itself, the CLI-owned "memory" fed back into
 //! each step's prompt, any tool call, and any workspace mutation -- happens
 //! here, in the CLI process, never in Runtime. Runtime is called only
-//! through repeated [`pipeline::one_shot`] calls (§14 "Allow repeated
+//! through repeated [`render::print_answer`] calls (§14 "Allow repeated
 //! Runtime API calls") -- one independent one-shot Runtime session per
 //! step, each given only a short, CLI-assembled prompt, rather than one
 //! long-lived chat session replaying the whole transcript every turn (which
@@ -28,11 +28,12 @@
 
 use std::path::{Path, PathBuf};
 
-use magnetar_runtime::{CliBoundaryError, ModelRef};
+use magnetar_runtime::CliBoundaryError;
 
 use crate::observability::{CliObservationKind, CliObserver};
+use crate::pipeline::Model;
 use crate::process::ProcessPolicy;
-use crate::{pipeline, render, tools};
+use crate::{render, tools};
 
 /// Bounds the number of Runtime Inference API calls one `magnetar agent`
 /// invocation can make, so a caller cannot accidentally start an unbounded
@@ -128,7 +129,7 @@ fn resolve_workspace_write_path(base: &Path, requested: &str) -> Result<PathBuf,
 }
 
 /// Runs the agent loop: up to `options.steps` (clamped to
-/// `[1, MAX_AGENT_STEPS]`) independent [`pipeline::one_shot`] calls, each
+/// `[1, MAX_AGENT_STEPS]`) independent [`render::print_answer`] calls, each
 /// turn's prompt built here in the CLI from `goal` (step 0) or the previous
 /// step's own (CLI-owned) output (later steps). This is the entire
 /// "planning" this increment implements: iterative re-prompting, not a
@@ -141,7 +142,7 @@ fn resolve_workspace_write_path(base: &Path, requested: &str) -> Result<PathBuf,
 /// CLI-owned, explicit, user-requested actions, never triggered by the
 /// model's generated text. Returns the final step's decoded text.
 pub fn run_agent_loop(
-    model_ref: &ModelRef,
+    model: &mut Model,
     goal: &str,
     options: &AgentOptions,
     observer: &mut CliObserver,
@@ -155,10 +156,8 @@ pub fn run_agent_loop(
         } else {
             format!("continue: {last_output}")
         };
-        let (reply, generation_observer) = pipeline::one_shot(model_ref, &prompt_line)?;
-        render::print_generation_observations(&generation_observer);
-        println!("[agent step {}] {reply}", step + 1);
-        last_output = reply;
+        let label = format!("[agent step {}] ", step + 1);
+        last_output = render::print_answer(model, &label, &prompt_line, None)?;
     }
 
     if let Some(program) = &options.tool {
@@ -200,6 +199,11 @@ pub fn run_agent_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use magnetar_runtime::ModelRef;
+
+    fn built_in() -> Model {
+        Model::BuiltIn(ModelRef::new("qwen-test").unwrap())
+    }
 
     fn default_options() -> AgentOptions {
         AgentOptions {
@@ -216,16 +220,16 @@ mod tests {
     /// executes a tool or mutates the workspace unless explicitly asked.
     #[test]
     fn agent_loop_runs_bounded_steps_without_tool_or_write_by_default() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = default_options();
         let mut observer = CliObserver::new();
-        let output = run_agent_loop(&model_ref, "reach the goal", &options, &mut observer).unwrap();
+        let output = run_agent_loop(&mut model, "reach the goal", &options, &mut observer).unwrap();
         assert!(!output.is_empty());
     }
 
     #[test]
     fn agent_loop_clamps_steps_to_max_agent_steps() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = AgentOptions {
             steps: 1000,
             ..default_options()
@@ -234,7 +238,7 @@ mod tests {
         // Would run effectively forever against a real model; proves the
         // loop itself is CLI-bounded (MAX_AGENT_STEPS) rather than trusting
         // the caller-supplied step count.
-        let error = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap_err();
+        let error = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap_err();
         assert!(error.runtime_category().is_some());
     }
 
@@ -244,7 +248,7 @@ mod tests {
     /// tool.
     #[test]
     fn agent_loop_tool_is_denied_by_deny_policy_regardless_of_the_flag() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = AgentOptions {
             steps: 1,
             tool: Some("whoami".to_string()),
@@ -252,7 +256,7 @@ mod tests {
             ..default_options()
         };
         let mut observer = CliObserver::new();
-        let error = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap_err();
+        let error = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap_err();
         assert!(matches!(error, CliBoundaryError::CliShellDenied { .. }));
     }
 
@@ -261,7 +265,7 @@ mod tests {
     /// this path once the policy allows the tool to run.
     #[test]
     fn agent_loop_tool_execution_is_observed_when_policy_allows_it() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = AgentOptions {
             steps: 1,
             tool: Some("whoami".to_string()),
@@ -272,7 +276,7 @@ mod tests {
         // "whoami" may not exist in every environment; either outcome is
         // fine here, the property under test is only whether a
         // successful run gets observed.
-        if run_agent_loop(&model_ref, "goal", &options, &mut observer).is_ok() {
+        if run_agent_loop(&mut model, "goal", &options, &mut observer).is_ok() {
             assert!(
                 observer
                     .observations()
@@ -286,14 +290,14 @@ mod tests {
     /// gated it at all.
     #[test]
     fn agent_loop_write_is_denied_by_default_policy() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = AgentOptions {
             steps: 1,
             write: Some("agent-write-denied-test.txt".to_string()),
             ..default_options()
         };
         let mut observer = CliObserver::new();
-        let error = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap_err();
+        let error = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap_err();
         assert!(matches!(
             error,
             CliBoundaryError::CliWorkspaceAccessDenied { .. }
@@ -306,7 +310,7 @@ mod tests {
     /// never touches the filesystem.
     #[test]
     fn agent_loop_write_option_writes_final_output_to_the_given_path() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let relative_name = format!("magnetar-cli-agent-write-test-{}.txt", std::process::id());
         let options = AgentOptions {
             steps: 1,
@@ -315,7 +319,7 @@ mod tests {
             ..default_options()
         };
         let mut observer = CliObserver::new();
-        let output = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap();
+        let output = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap();
         let full_path = std::env::current_dir().unwrap().join(&relative_name);
         assert!(!output.is_empty());
         assert!(full_path.exists());
@@ -327,7 +331,7 @@ mod tests {
     /// policy allows writing at all.
     #[test]
     fn agent_loop_write_rejects_a_path_escaping_the_working_directory() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let options = AgentOptions {
             steps: 1,
             write: Some("../escape-attempt.txt".to_string()),
@@ -335,7 +339,7 @@ mod tests {
             ..default_options()
         };
         let mut observer = CliObserver::new();
-        let error = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap_err();
+        let error = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap_err();
         assert!(matches!(
             error,
             CliBoundaryError::CliWorkspaceAccessDenied { .. }
@@ -346,7 +350,7 @@ mod tests {
     /// forwarded to `std::fs::write` unchecked.
     #[test]
     fn agent_loop_write_rejects_an_absolute_path() {
-        let model_ref = ModelRef::new("qwen-test").unwrap();
+        let mut model = built_in();
         let absolute = std::env::temp_dir()
             .join("magnetar-cli-agent-write-absolute-test.txt")
             .to_str()
@@ -359,7 +363,7 @@ mod tests {
             ..default_options()
         };
         let mut observer = CliObserver::new();
-        let error = run_agent_loop(&model_ref, "goal", &options, &mut observer).unwrap_err();
+        let error = run_agent_loop(&mut model, "goal", &options, &mut observer).unwrap_err();
         assert!(matches!(
             error,
             CliBoundaryError::CliWorkspaceAccessDenied { .. }

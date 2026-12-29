@@ -16,11 +16,11 @@
 //! needs to call directly because it never asks Runtime to perform a
 //! CLI-owned capability in the first place).
 //!
-//! Honesty note: `magnetar-runtime` now exposes a tiny first-native fixture
-//! generation path. This CLI is built honestly against what the Runtime
-//! actually offers today; it does not fake production model quality, and it
-//! does not bypass Runtime validation to fabricate a successful model load,
-//! resolution, generation, or unload.
+//! A command generates with a checkpoint directory the user names
+//! (`checkpoint.rs`), or with the tiny demonstration model built into this
+//! binary. In both cases the Runtime validates, loads and generates: this CLI
+//! does not fabricate a successful model load, resolution, generation, or
+//! unload.
 //!
 //! This increment adds opt-in file (`--file`), Git (`--git-diff`), and
 //! environment-secret (`--env-secret`) context collection to `magnetar
@@ -46,6 +46,7 @@
 
 mod agent;
 mod aliases;
+mod checkpoint;
 mod commands;
 mod config;
 mod network;

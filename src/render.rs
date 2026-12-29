@@ -14,7 +14,12 @@
 //! function that returns a `String` instead of printing directly, so
 //! redaction can be asserted in tests without capturing real stdout.
 
+use std::io::{self, Write};
+
 use magnetar_runtime::{CliBoundaryError, DeviceMetadata, InferenceApiObserver, ProviderMetadata};
+
+use crate::checkpoint::{self, Answer};
+use crate::pipeline::{self, Model, Turn};
 
 /// Prints a [`CliBoundaryError`] to stderr via its `Display` impl only --
 /// never `{:?}`. `Display` is the structured, human-readable rendering that
@@ -99,6 +104,79 @@ pub fn print_generation_observations(observer: &InferenceApiObserver) {
     }
 }
 
+/// Answers `prompt` on the terminal after `label` and returns the answer: text
+/// from a checkpoint appears as it is produced, the built-in model's follows
+/// its observations.
+pub fn print_answer(
+    model: &mut Model,
+    label: &str,
+    prompt: &str,
+    max_tokens: Option<usize>,
+) -> Result<String, CliBoundaryError> {
+    let text = match model {
+        Model::BuiltIn(model_ref) => {
+            let (text, observer) = pipeline::one_shot(model_ref, prompt)?;
+            print_generation_observations(&observer);
+            println!("{label}{text}");
+            text
+        }
+        Model::Checkpoint(checkpoint) => {
+            print!("{label}");
+            let limit = max_tokens.unwrap_or(checkpoint::DEFAULT_MAX_TOKENS);
+            let answer = checkpoint.answer(prompt, limit, &mut print_piece)?;
+            end_line();
+            note_a_cut_answer(&answer);
+            answer.text
+        }
+    };
+    if looks_like_tool_call(&text) {
+        note_a_tool_call();
+    }
+    Ok(text)
+}
+
+/// Prints one turn of a chat. The text of a checkpoint was printed by
+/// [`print_piece`] as it was produced.
+pub fn print_turn(turn: &Turn) {
+    match turn {
+        Turn::BuiltIn(text, observer) => {
+            print_generation_observations(observer);
+            println!("{text}");
+        }
+        Turn::Checkpoint(answer) => {
+            end_line();
+            note_a_cut_answer(answer);
+        }
+    }
+    if looks_like_tool_call(turn.text()) {
+        note_a_tool_call();
+    }
+}
+
+/// Prints a piece of an answer at once. An error means nobody reads it.
+pub fn print_piece(piece: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(piece.as_bytes())?;
+    out.flush()
+}
+
+/// Ends the line of a complete answer, which is no error to stop reading.
+fn end_line() {
+    let _ = print_piece("\n");
+}
+
+fn note_a_cut_answer(answer: &Answer) {
+    if answer.cut {
+        eprintln!("magnetar: the answer reached its limit of new tokens; see --max-tokens");
+    }
+}
+
+fn note_a_tool_call() {
+    eprintln!(
+        "note: this looks like it might be a tool call; magnetar-cli does not execute tool calls in this increment"
+    );
+}
+
 /// Heuristic-only detector for tool-call-like text in decoded model
 /// output. This is **not** a real tool-call protocol parser -- it is a
 /// deliberately simple placeholder heuristic (a fenced code block whose
@@ -127,9 +205,9 @@ pub fn print_usage() {
         r#"magnetar -- first-party client/workspace/agent runtime around Magnetar inference
 
 USAGE:
-    magnetar run <model-ref> [--file <path>] [--git-diff] [--workspace] [--url <http-url>] [--tool <program>] [--env-secret <NAME>] <prompt text...>
-    magnetar chat <model-ref>
-    magnetar agent <model-ref> [--steps N] [--tool <program>] [--write <path>] <goal text...>
+    magnetar run <model> [--max-tokens N] [--file <path>] [--git-diff] [--workspace] [--url <http-url>] [--tool <program>] [--env-secret <NAME>] <prompt text...>
+    magnetar chat <model> [--max-tokens N]
+    magnetar agent <model> [--steps N] [--tool <program>] [--write <path>] <goal text...>
     magnetar model list
     magnetar model inspect <model-ref>
     magnetar model load <model-ref>
@@ -142,6 +220,15 @@ USAGE:
     magnetar serve --demo-request <model-ref> <prompt text...>
     magnetar version
     magnetar --help
+
+MODEL:
+    A directory that holds a Hugging Face checkpoint, written as a path
+    (`./qwen2.5-0.5b-instruct`, `/models/qwen`), or `qwen-test`, a tiny model
+    built into this program that only proves the Runtime works.
+
+FLAGS (magnetar run, magnetar chat):
+    --max-tokens N         Longest answer, in tokens (default 512). For a
+                          checkpoint only.
 
 FLAGS (magnetar run):
     --file <path>        Read a UTF-8 file in the CLI and include its content
@@ -176,11 +263,8 @@ FLAGS (magnetar agent):
                           path (CLI-owned workspace mutation; Runtime never
                           touches the filesystem).
 
-NOTE: `run`/`chat`/`agent` exercise the Runtime first-native fixture path:
-prompt text is tokenized by Runtime, logits come from Runtime-owned model
-execution evidence, and sampling/streaming run through the normal Runtime API.
-The bundled fixture is intentionally tiny and deterministic, so decoded text
-is a conformance signal rather than production-quality model output. See
+NOTE: the answer goes to stdout and everything else about a checkpoint to
+stderr, so `magnetar run ./model ... > answer.txt` keeps the answer alone. See
 openspec/changes/define-magnetar-cli-inference-boundary/proposal.md for the
 CLI/Runtime authority boundary this binary implements."#
     );

@@ -1073,7 +1073,9 @@ name = "magnetar-cli"
 version = "0.1.0"
 dependencies = [
  "magnetar-loader-huggingface",
+ "magnetar-provider-cpu",
  "magnetar-runtime",
+ "serde_json",
 ]
 
 [[package]]
@@ -1166,6 +1168,17 @@ dependencies = [
  "magnetar-core",
  "magnetar-graph",
  "magnetar-kernel",
+]
+
+[[package]]
+name = "magnetar-provider-cpu"
+version = "1.0.0"
+source = "git+https://github.com/astorise/Magnetar-provider-CPU?rev=d1f12555ff750ca4f064aaf33b0a379df5ceb06f#d1f12555ff750ca4f064aaf33b0a379df5ceb06f"
+dependencies = [
+ "magnetar-core",
+ "magnetar-graph",
+ "magnetar-kernel",
+ "magnetar-provider-api",
 ]
 
 [[package]]
