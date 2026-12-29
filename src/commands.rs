@@ -21,16 +21,15 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use magnetar_loader_huggingface::HuggingFaceIngestor;
 use magnetar_runtime::{
-    CliBoundaryError, InferenceApiError, MAGNETAR_RUNTIME_VERSION, ModelArtifactSource,
-    ModelInstanceId, ModelInstanceUnloadPolicy, ModelLoadingApiRequest, ModelLoadingCoordinator,
+    CliBoundaryError, InferenceApiError, MAGNETAR_RUNTIME_VERSION, ModelInstanceId,
+    ModelInstanceUnloadPolicy, ModelLoadingApiRequest, ModelLoadingCoordinator,
     ModelLoadingRequest, ModelLoadingRequestId, ModelRef, ModelRegistry, ModelResolutionRequest,
-    PROVIDER_CONFORMANCE_SUITE_VERSION, ProductionModelArtifactIngestor, ProductionModelSource,
-    ReferenceCpuProvider, Runtime, load_model, load_production_model_instance,
+    PROVIDER_CONFORMANCE_SUITE_VERSION, ReferenceCpuProvider, Runtime, load_model,
     unload_model_instance,
 };
 
+use crate::checkpoint::Checkpoint;
 use crate::observability::{CliObservationKind, CliObserver};
 use crate::{agent, aliases, config, network, pipeline, render, secrets, serve, tools};
 
@@ -129,6 +128,8 @@ pub fn dispatch(args: &[String]) -> Result<(), CliBoundaryError> {
 /// where explicitly requested").
 #[derive(Debug, Default)]
 struct RunFlags {
+    /// Not a context: the longest answer of a checkpoint, in tokens.
+    max_tokens: Option<usize>,
     file: Option<String>,
     git_diff: bool,
     workspace: bool,
@@ -155,6 +156,35 @@ fn require_flag_value(
         })
 }
 
+/// Reads the value of `--max-tokens`: at least one token.
+fn parse_max_tokens(iter: &mut impl Iterator<Item = String>) -> Result<usize, CliBoundaryError> {
+    let value = require_flag_value("--max-tokens", iter)?;
+    value
+        .parse()
+        .ok()
+        .filter(|tokens| *tokens > 0)
+        .ok_or_else(|| CliBoundaryError::CliCommandInvalid {
+            reason: format!("invalid --max-tokens value '{value}'"),
+        })
+}
+
+/// The model `name` stands for. The built-in model always answers with a few
+/// tokens, so a limit for it is refused rather than ignored.
+fn parse_target(
+    name: &str,
+    max_tokens: Option<usize>,
+) -> Result<pipeline::Target, CliBoundaryError> {
+    let target = pipeline::Target::parse(name)?;
+    if max_tokens.is_some() && matches!(target, pipeline::Target::BuiltIn(_)) {
+        return Err(CliBoundaryError::CliCommandInvalid {
+            reason: format!(
+                "--max-tokens is for a checkpoint; '{name}' is not a path (write './{name}' for a directory)"
+            ),
+        });
+    }
+    Ok(target)
+}
+
 /// Splits `args` into recognized [`RunFlags`] and the remaining positional
 /// arguments (model reference + prompt words), preserving relative order.
 /// Pure CLI-side argument parsing; never touches Runtime.
@@ -176,6 +206,7 @@ fn parse_run_flags(args: &[String]) -> Result<(RunFlags, Vec<String>), CliBounda
         }
         match arg.as_str() {
             "--" => end_of_flags = true,
+            "--max-tokens" => flags.max_tokens = Some(parse_max_tokens(&mut iter)?),
             "--file" => flags.file = Some(require_flag_value("--file", &mut iter)?),
             "--git-diff" => flags.git_diff = true,
             "--workspace" => flags.workspace = true,
@@ -272,11 +303,11 @@ fn assemble_prompt(base: &str, sections: &[(&str, &str)]) -> String {
     parts.join("\n\n")
 }
 
-const RUN_USAGE: &str = "usage: magnetar run <model-ref> [--file <path>] [--git-diff] [--workspace] [--url <http-url>] [--tool <program>] [--env-secret <NAME>] <prompt text...>";
+const RUN_USAGE: &str = "usage: magnetar run <model> [--max-tokens N] [--file <path>] [--git-diff] [--workspace] [--url <http-url>] [--tool <program>] [--env-secret <NAME>] <prompt text...>";
 
-/// `magnetar run <model-ref> [--file <path>] [--git-diff] [--workspace]
+/// `magnetar run <model> [--max-tokens N] [--file <path>] [--git-diff] [--workspace]
 /// [--url <http-url>] [--tool <program>] [--env-secret <NAME>] <prompt
-/// text...>`. See `pipeline::one_shot` for the full flow: parse args and
+/// text...>`. Parse args and
 /// assemble prompt context here in the CLI, then hand off to the Runtime
 /// Inference API for everything inference-scoped.
 fn cmd_run(args: &[String], observer: &mut CliObserver) -> Result<(), CliBoundaryError> {
@@ -312,11 +343,10 @@ fn cmd_run(args: &[String], observer: &mut CliObserver) -> Result<(), CliBoundar
     }
     let base_prompt = prompt_words.join(" ");
 
-    // Model Aliases (§6/§22): resolve a friendly alias to a literal
-    // reference before it goes through the exact same `ModelRef::new`
-    // validation as any literal input -- alias resolution cannot bypass
-    // that validation by construction.
-    let model_ref = ModelRef::new(aliases::resolve_alias(&model_ref_arg))?;
+    // Model Aliases (§6/§22): a friendly alias goes through the exact same
+    // `ModelRef::new` validation as any literal input. A checkpoint is loaded
+    // only once the context below is collected.
+    let target = parse_target(&model_ref_arg, flags.max_tokens)?;
 
     let file_context = match &flags.file {
         Some(path) => {
@@ -404,25 +434,16 @@ fn cmd_run(args: &[String], observer: &mut CliObserver) -> Result<(), CliBoundar
         CliObservationKind::RuntimeRequestSubmitted,
         "run: submitting one-shot pipeline request",
     );
-    let (text, generation_observer) = pipeline::one_shot(&model_ref, &prompt)?;
-    render::print_generation_observations(&generation_observer);
+    let mut model = target.open()?;
+    let text = render::print_answer(&mut model, "", &prompt, flags.max_tokens)?;
     observer.observe(
         CliObservationKind::StreamRendered,
-        format!(
-            "stream rendered: {} observation(s)",
-            generation_observer.observations().len()
-        ),
+        format!("answer rendered: {} byte(s)", text.len()),
     );
-    if render::looks_like_tool_call(&text) {
-        println!(
-            "note: this looks like it might be a tool call; magnetar-cli does not execute tool calls in this increment"
-        );
-    }
-    println!("{text}");
     Ok(())
 }
 
-/// `magnetar chat <model-ref>`. Manages the interactive loop, terminal
+/// `magnetar chat <model> [--max-tokens N]`. Manages the interactive loop, terminal
 /// prompt, CLI-owned transcript, and CLI-owned command history entirely in
 /// this function; only each turn's prompt text/chat messages cross into
 /// `pipeline::ChatSession::turn` (and from there into the Runtime
@@ -438,23 +459,39 @@ fn cmd_chat(args: &[String], observer: &mut CliObserver) -> Result<(), CliBounda
     // names -- previously it named this function but nothing here actually
     // called `resolve_model_ref_arg` (#56).
     let config = config::CliConfig::default();
-    let positional_args: Vec<String> = args.first().into_iter().cloned().collect();
+    let mut max_tokens = None;
+    let mut positional_args = Vec::new();
+    let mut iter = args.iter().cloned();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--max-tokens" => max_tokens = Some(parse_max_tokens(&mut iter)?),
+            other if other.starts_with("--") => {
+                return Err(CliBoundaryError::CliCommandInvalid {
+                    reason: format!("unrecognized flag '{other}'"),
+                });
+            }
+            _ => positional_args.push(arg),
+        }
+    }
     let Some(model_ref_arg) = config::resolve_model_ref_arg(&positional_args, &config) else {
         return Err(CliBoundaryError::CliCommandInvalid {
-            reason: "usage: magnetar chat <model-ref>".into(),
+            reason: "usage: magnetar chat <model> [--max-tokens N]".into(),
         });
     };
-    let model_ref = ModelRef::new(aliases::resolve_alias(model_ref_arg))?;
-    let mut chat = pipeline::ChatSession::open(&model_ref)?;
+    let model = parse_target(model_ref_arg, max_tokens)?.open()?;
+    let mut chat = pipeline::ChatSession::open(model, max_tokens)?;
     // Records that this chat's turns are bound to one persistent Runtime
     // session (task 8.3) -- the id itself, not any prompt or transcript
     // content, so it stays within the redaction rules this module's
     // `CliObservation.message` doc comment requires.
     observer.observe(
         CliObservationKind::RuntimeRequestSubmitted,
-        format!("chat session opened: session={}", chat.session_id()),
+        match chat.session_id() {
+            Some(id) => format!("chat session opened: session={id}"),
+            None => "chat session opened on a checkpoint".to_string(),
+        },
     );
-    println!("magnetar chat -- native fixture inference; type 'exit', 'cancel', or Ctrl-D to quit");
+    println!("magnetar chat -- type 'exit', 'cancel', or Ctrl-D to quit");
 
     let stdin = io::stdin();
     let mut input = stdin.lock();
@@ -524,22 +561,13 @@ fn cmd_chat(args: &[String], observer: &mut CliObserver) -> Result<(), CliBounda
             CliObservationKind::RuntimeRequestSubmitted,
             "chat: submitting turn",
         );
-        match chat.turn(line) {
-            Ok((reply, generation_observer)) => {
-                render::print_generation_observations(&generation_observer);
+        match chat.turn(line, &mut render::print_piece) {
+            Ok(turn) => {
+                render::print_turn(&turn);
                 observer.observe(
                     CliObservationKind::StreamRendered,
-                    format!(
-                        "stream rendered: {} observation(s)",
-                        generation_observer.observations().len()
-                    ),
+                    format!("answer rendered: {} byte(s)", turn.text().len()),
                 );
-                if render::looks_like_tool_call(&reply) {
-                    println!(
-                        "note: this looks like it might be a tool call; magnetar-cli does not execute tool calls in this increment"
-                    );
-                }
-                println!("{reply}");
             }
             Err(error) => render::print_error(&error),
         }
@@ -556,7 +584,8 @@ fn cmd_chat(args: &[String], observer: &mut CliObserver) -> Result<(), CliBounda
     chat.close()
 }
 
-const AGENT_USAGE: &str = "usage: magnetar agent <model-ref> [--steps N] [--tool <program>] [--write <path>] <goal text...>";
+const AGENT_USAGE: &str =
+    "usage: magnetar agent <model> [--steps N] [--tool <program>] [--write <path>] <goal text...>";
 
 /// `magnetar agent <model-ref> [--steps N] [--tool <program>] [--write
 /// <path>] <goal text...>` (§14 "Agent Orchestration"). Parses agent-loop
@@ -613,7 +642,7 @@ fn cmd_agent(args: &[String], observer: &mut CliObserver) -> Result<(), CliBound
             reason: "agent goal text is required".into(),
         });
     }
-    let model_ref = ModelRef::new(aliases::resolve_alias(&model_ref_arg))?;
+    let mut model = pipeline::Target::parse(&model_ref_arg)?.open()?;
     let goal = goal_words.join(" ");
     observer.observe(
         CliObservationKind::RuntimeRequestSubmitted,
@@ -630,7 +659,7 @@ fn cmd_agent(args: &[String], observer: &mut CliObserver) -> Result<(), CliBound
         tool_policy: config.tool_policy,
         write_policy: config.write_policy,
     };
-    agent::run_agent_loop(&model_ref, &goal, &options, observer)?;
+    agent::run_agent_loop(&mut model, &goal, &options, observer)?;
     Ok(())
 }
 
@@ -696,24 +725,6 @@ fn cmd_model_inspect(args: &[String]) -> Result<(), CliBoundaryError> {
     Ok(())
 }
 
-/// Resolves whether `input` names a local model file path rather than a
-/// friendly alias/literal `ModelRef` string (§23 "Resolve local paths in
-/// CLI"). A conservative heuristic: `input` is treated as a local path only
-/// if it contains a path separator or starts with `.` -- a bare
-/// alphanumeric name like `"qwen-small"` is never misread as a path. This
-/// mirrors (and is only needed because of) `ModelRef::new`'s own
-/// validation, which rejects anything that resembles a filesystem path by
-/// construction (see `magnetar_runtime::inference_api::validate_model_reference`)
-/// -- a local model file can never be smuggled through as an opaque
-/// `ModelRef`. Entirely CLI-side; never touches Runtime.
-fn resolve_local_model_path(input: &str) -> Option<std::path::PathBuf> {
-    let looks_like_path = input.contains('/') || input.contains('\\') || input.starts_with('.');
-    if !looks_like_path {
-        return None;
-    }
-    Some(std::path::PathBuf::from(input))
-}
-
 /// `magnetar model load <model-ref>` / `magnetar model load --file <path>`.
 /// Per "CLI Model Resolution Does Not Bypass Loading"
 /// (`specs/model-loading/spec.md`), this first attempts the real
@@ -742,7 +753,7 @@ fn cmd_model_load(args: &[String]) -> Result<(), CliBoundaryError> {
     // but pointing the caller at `--file` directly is clearer than
     // surfacing that generic rejection.
     if let Some(first) = args.first()
-        && resolve_local_model_path(first).is_some()
+        && pipeline::resolve_local_model_path(first).is_some()
     {
         return Err(CliBoundaryError::CliCommandInvalid {
             reason: format!(
@@ -769,82 +780,26 @@ fn cmd_model_load(args: &[String]) -> Result<(), CliBoundaryError> {
     Ok(())
 }
 
-/// `magnetar model load --file <path>` (§23 "Local Model Files"). Path
-/// resolution -- a single `std::fs::canonicalize` existence check, never a
-/// directory scan -- happens here in the CLI (§150). `path` may name either
-/// a production Hugging Face-style bundle *directory* directly, or a file
-/// inside one (its own `config.json`, most naturally); either way the
-/// bundle root is authorized once, here, and handed to the real external
-/// production ingestor (`loaders/huggingface`) as an already-authorized
-/// [`ProductionModelSource`] -- Runtime and the ingestor never receive a
-/// raw path string or perform their own filesystem discovery
-/// (`implement-production-qwen-model-loading` task 10.4: this no longer
-/// builds a fixture manifest for local files).
+/// `magnetar model load --file <path>` (§23 "Local Model Files"): loads the
+/// checkpoint in the directory `path`, or in the directory of the file `path`,
+/// and generates one token: a configuration the Component or the weights do
+/// not fit loads, and fails only then. The model is released when the command
+/// ends; `run` and `chat` load the one they use.
 fn cmd_model_load_local_file(args: &[String]) -> Result<(), CliBoundaryError> {
-    let Some(raw_path) = args.first() else {
+    let Some(path) = args.first() else {
         return Err(CliBoundaryError::CliCommandInvalid {
             reason: "usage: magnetar model load --file <path>".into(),
         });
     };
-    let canonical =
-        std::fs::canonicalize(raw_path).map_err(|error| CliBoundaryError::CliFileReadFailed {
-            reason: format!("local model path '{raw_path}' is not accessible: {error}"),
-        })?;
-    let bundle_root = if canonical.is_dir() {
-        canonical.clone()
-    } else if canonical.is_file() {
-        canonical
-            .parent()
-            .ok_or_else(|| CliBoundaryError::CliFileReadFailed {
-                reason: format!(
-                    "local model path '{}' has no parent bundle directory",
-                    canonical.display()
-                ),
-            })?
-            .to_path_buf()
-    } else {
-        return Err(CliBoundaryError::CliFileReadFailed {
-            reason: format!(
-                "local model path '{}' is neither a file nor a directory",
-                canonical.display()
-            ),
-        });
-    };
-
-    let source = ProductionModelSource::authorized_local_bundle(
-        ModelArtifactSource::LocalPath(bundle_root.clone()),
-        bundle_root.clone(),
-    );
-    let ingested = HuggingFaceIngestor::new()
-        .ingest(&source)
-        .map_err(|error| CliBoundaryError::CliFileReadFailed {
-            reason: format!(
-                "local model bundle '{}' failed production ingestion: {error}",
-                bundle_root.display()
-            ),
-        })?;
-
-    let mut runtime = Runtime::builder()
-        .register_provider(Arc::new(ReferenceCpuProvider::new()))
-        .build()
-        .map_err(|error| CliBoundaryError::CliRuntimeUnavailable {
-            reason: error.to_string(),
-        })?;
-    let instance = load_production_model_instance(
-        &mut runtime,
-        &ingested.manifest,
-        ingested.payload_source.as_ref(),
-    )?;
-    println!(
-        "model instance {instance:?} for local bundle '{}' loaded and ready",
-        bundle_root.display()
-    );
+    let mut checkpoint = Checkpoint::load(std::path::Path::new(path))?;
+    checkpoint.answer("hi", 1, &mut |_| Ok(()))?;
+    checkpoint.unload()?;
+    println!("the checkpoint '{path}' loads and generates");
     Ok(())
 }
 
-/// Shared Runtime model loading call used by both [`cmd_model_load`] and
-/// [`cmd_model_load_local_file`]: builds a fresh `ModelLoadingCoordinator`
-/// and a `Runtime` sealed with an empty `ModelTrustStore` (trusts nothing --
+/// Runtime model loading call used by [`cmd_model_load`]: builds a fresh
+/// `ModelLoadingCoordinator` and a `Runtime` sealed with an empty `ModelTrustStore` (trusts nothing --
 /// this CLI path never configures a deployment trust policy), and calls the
 /// real `magnetar_runtime::load_model`, which evaluates trust from that
 /// Runtime internally rather than accepting a caller-supplied decision.
@@ -1314,18 +1269,6 @@ mod tests {
         assert!(prompt.contains("goal"));
     }
 
-    /// §23/§29 "Add local model file tests": a bare alias-like string is
-    /// never mistaken for a local path, but any string containing a path
-    /// separator or a leading `.` is.
-    #[test]
-    fn resolve_local_model_path_only_matches_path_like_input() {
-        assert!(resolve_local_model_path("qwen-small").is_none());
-        assert!(resolve_local_model_path("cpu-default").is_none());
-        assert!(resolve_local_model_path("./model.bin").is_some());
-        assert!(resolve_local_model_path("models/model.bin").is_some());
-        assert!(resolve_local_model_path("models\\model.bin").is_some());
-    }
-
     /// §23/§29: local model loading resolves the path in the CLI (a single
     /// existence check) and fails with a structured `CliFileReadFailed` for
     /// a path that does not exist -- never a panic, never a directory scan.
@@ -1336,61 +1279,6 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(error, CliBoundaryError::CliFileReadFailed { .. }));
-    }
-
-    /// §23/§29: a real local file resolves, is attached to the manifest as
-    /// an authorized `ModelArtifactSource::LocalPath`, and the real
-    /// `load_model` call still runs (and legitimately fails on trust, same
-    /// as the `<model-ref>` path -- see `cmd_model_load`'s doc comment).
-    #[test]
-    fn cmd_model_load_local_file_existing_file_reaches_load_model_and_fails_on_trust() {
-        let dir = std::env::temp_dir().join(format!(
-            "magnetar-cli-local-model-test-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // A minimal but real Hugging Face-style bundle: real config.json,
-        // real single-tensor Safetensors bytes with a real 8-byte header-
-        // length prefix (matching `loaders/huggingface`'s own test helper
-        // shape) -- ingestion must succeed and genuinely reach
-        // `load_production_model_instance`, which fails on trust (this test
-        // builds a `Runtime` with no configured trust policy, same as
-        // `cmd_model_load_calls_real_load_model_and_fails_on_trust`), not
-        // on parsing.
-        std::fs::write(
-            dir.join("config.json"),
-            r#"{
-                "architectures": ["Qwen2ForCausalLM"],
-                "model_type": "qwen2",
-                "hidden_size": 4,
-                "intermediate_size": 8,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 2,
-                "vocab_size": 16,
-                "rms_norm_eps": 1e-6,
-                "rope_theta": 10000.0,
-                "tie_word_embeddings": false
-            }"#,
-        )
-        .unwrap();
-        let tensor_name = "model.embed_tokens.weight";
-        let header =
-            format!(r#"{{"{tensor_name}":{{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}}}"#);
-        let mut safetensors_bytes = (header.len() as u64).to_le_bytes().to_vec();
-        safetensors_bytes.extend_from_slice(header.as_bytes());
-        safetensors_bytes.extend_from_slice(&1.0f32.to_le_bytes());
-        std::fs::write(dir.join("model.safetensors"), &safetensors_bytes).unwrap();
-
-        let error = cmd_model_load_local_file(&[dir.to_str().unwrap().to_string()]).unwrap_err();
-        assert!(
-            error.runtime_category().is_some(),
-            "expected a Runtime-originated (trust) failure, not an ingestion/CLI-boundary one: \
-             {error:?}"
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// §42/§29: `magnetar model load <model-ref>` calls the real

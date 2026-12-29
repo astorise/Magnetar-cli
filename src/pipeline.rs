@@ -1,9 +1,10 @@
 //! One-shot and chat-turn inference pipelines built entirely from the
 //! Runtime Inference API (`magnetar_runtime::inference_api` and friends).
 //!
-//! `magnetar run` and `magnetar chat` now use the runtime's first native
-//! fixture path. The CLI still owns prompt/context assembly, but logits come
-//! from Runtime model execution evidence rather than a CLI placeholder.
+//! A command names either a directory that holds a checkpoint
+//! ([`crate::checkpoint`]) or the small demonstration model built into this
+//! CLI, which the Runtime's first native fixture path runs. The CLI owns
+//! prompt/context assembly and the transcript in both cases.
 
 use magnetar_runtime::{
     ArtifactFormat, ChatMessage, ChatTemplateFormatter, CliBoundaryError, FirstNativeChatSession,
@@ -25,8 +26,8 @@ use magnetar_runtime::{
 /// hard-require `model_ref == "qwen-test"`), so bundling its Component here
 /// is not a stand-in for real model loading -- it genuinely is the whole
 /// feature this alias offers.
-const QWEN_COMPONENT_BYTES: &[u8] = include_bytes!("../fixtures/qwen-real.component.wasm");
-const QWEN_COMPONENT_MANIFEST_BYTES: &[u8] =
+pub const QWEN_COMPONENT_BYTES: &[u8] = include_bytes!("../fixtures/qwen-real.component.wasm");
+pub const QWEN_COMPONENT_MANIFEST_BYTES: &[u8] =
     include_bytes!("../fixtures/qwen-real.component.wasm.magnetar-component.yaml");
 
 /// Pushes this CLI's bundled Qwen Component artifact to the Runtime, if it
@@ -47,6 +48,10 @@ use magnetar_runtime::{
     TokenizerId, TokenizerMetadata, TokenizerRevision,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use crate::aliases::resolve_alias;
+use crate::checkpoint::{self, Answer, Checkpoint};
 
 /// Maximum number of decode steps used by the native fixture path.
 pub const DEFAULT_MAX_NEW_TOKENS: usize = 8;
@@ -180,7 +185,54 @@ impl ChatTemplateFormatter for CliChatTemplateFormatter {
     }
 }
 
-/// `magnetar run`'s full pipeline: delegate prompt execution to Runtime's
+/// The model a command names, before anything is loaded.
+#[derive(Debug)]
+pub enum Target {
+    /// The model built into this CLI, or a reference the Runtime refuses.
+    BuiltIn(ModelRef),
+    /// A directory that holds a Hugging Face checkpoint, or a file inside it.
+    Checkpoint(PathBuf),
+}
+
+/// A model ready to generate.
+pub enum Model {
+    BuiltIn(ModelRef),
+    Checkpoint(Box<Checkpoint>),
+}
+
+impl Target {
+    /// Only what looks like a path is one: see [`resolve_local_model_path`].
+    pub fn parse(name: &str) -> Result<Self, CliBoundaryError> {
+        Ok(match resolve_local_model_path(name) {
+            Some(path) => Self::Checkpoint(path),
+            None => Self::BuiltIn(ModelRef::new(resolve_alias(name))?),
+        })
+    }
+
+    /// Loads the checkpoint, which takes seconds: hence a line on stderr.
+    pub fn open(self) -> Result<Model, CliBoundaryError> {
+        Ok(match self {
+            Self::BuiltIn(model_ref) => Model::BuiltIn(model_ref),
+            Self::Checkpoint(path) => {
+                eprintln!("magnetar: loading {}", path.display());
+                Model::Checkpoint(Box::new(Checkpoint::load(&path)?))
+            }
+        })
+    }
+}
+
+/// Resolves whether `input` names a local model path rather than a friendly
+/// alias or a literal `ModelRef` (§23 "Resolve local paths in CLI"): it does
+/// when it contains a path separator or starts with `.`, so a bare name like
+/// `"qwen-small"` is never misread as a path. This mirrors `ModelRef::new`'s
+/// own validation, which rejects anything that resembles a filesystem path.
+/// Entirely CLI-side; never touches Runtime.
+pub fn resolve_local_model_path(input: &str) -> Option<PathBuf> {
+    let looks_like_path = input.contains('/') || input.contains('\\') || input.starts_with('.');
+    looks_like_path.then(|| PathBuf::from(input))
+}
+
+/// `magnetar run`'s pipeline on the built-in model: delegate prompt execution to Runtime's
 /// first-native fixture path and return the rendered output plus redacted
 /// observations.
 pub fn one_shot(
@@ -194,7 +246,9 @@ pub fn one_shot(
     Ok((generated.text, generated.observer))
 }
 
-/// A `magnetar chat` session: one persistent Runtime Inference Session
+/// A `magnetar chat` session. On a checkpoint, every turn sends the whole
+/// conversation, which the checkpoint's own chat template renders. The rest of
+/// this comment is about the built-in model: one persistent Runtime Inference Session
 /// reused across turns (task 8.3: every turn executes through this same
 /// persistent [`FirstNativeChatSession`], not a fresh one-shot Runtime per
 /// turn), plus a CLI-owned transcript kept entirely outside the Runtime
@@ -203,7 +257,9 @@ pub fn one_shot(
 /// Runtime session never sees the transcript, only per-turn prompt/
 /// generation requests.
 pub struct ChatSession {
-    chat: FirstNativeChatSession,
+    model: ChatModel,
+    /// New tokens of an answer.
+    max_tokens: usize,
     /// CLI-owned transcript: (role, text) pairs. Never sent to Runtime as a
     /// whole -- only the current turn's prompt text is.
     transcript: Vec<(String, String)>,
@@ -211,29 +267,59 @@ pub struct ChatSession {
     cancelled: bool,
 }
 
+enum ChatModel {
+    BuiltIn(Box<FirstNativeChatSession>),
+    Checkpoint(Box<Checkpoint>),
+}
+
 impl ChatSession {
-    pub fn open(model_ref: &ModelRef) -> Result<Self, CliBoundaryError> {
-        ensure_qwen_component_registered();
-        let chat = FirstNativeChatSession::open(model_ref).map_err(|error| {
-            CliBoundaryError::CliRuntimeRequestFailed(first_native_runtime_error_to_api_error(
-                error,
-            ))
-        })?;
+    /// Opens a conversation with `model`. `max_tokens` limits each answer.
+    pub fn open(model: Model, max_tokens: Option<usize>) -> Result<Self, CliBoundaryError> {
+        let (model, default) = match model {
+            Model::BuiltIn(model_ref) => {
+                ensure_qwen_component_registered();
+                let chat = FirstNativeChatSession::open(&model_ref).map_err(|error| {
+                    CliBoundaryError::CliRuntimeRequestFailed(
+                        first_native_runtime_error_to_api_error(error),
+                    )
+                })?;
+                (ChatModel::BuiltIn(Box::new(chat)), DEFAULT_MAX_NEW_TOKENS)
+            }
+            Model::Checkpoint(checkpoint) => {
+                if !checkpoint.has_chat_template() {
+                    return Err(CliBoundaryError::CliCommandInvalid {
+                        reason: "this checkpoint has no chat template; use 'magnetar run' to \
+                                 continue a text with it"
+                            .into(),
+                    });
+                }
+                (
+                    ChatModel::Checkpoint(checkpoint),
+                    checkpoint::DEFAULT_MAX_TOKENS,
+                )
+            }
+        };
         Ok(Self {
-            chat,
+            model,
+            max_tokens: max_tokens.unwrap_or(default),
             transcript: Vec::new(),
             next_turn: 0,
             cancelled: false,
         })
     }
 
-    /// The persistent Runtime `InferenceSessionId` every turn of this chat
-    /// session executes through -- stable across the whole session.
-    pub fn session_id(&self) -> &InferenceSessionId {
-        self.chat.session_id()
+    /// The persistent Runtime `InferenceSessionId` every turn on the built-in
+    /// model executes through -- stable across the whole session. A checkpoint
+    /// has one Runtime session per turn.
+    pub fn session_id(&self) -> Option<&InferenceSessionId> {
+        match &self.model {
+            ChatModel::BuiltIn(chat) => Some(chat.session_id()),
+            ChatModel::Checkpoint(_) => None,
+        }
     }
 
-    /// Runs one chat turn and returns the fixture-generated reply plus the
+    /// Runs one turn. On a checkpoint, `write` gets each piece of the answer as
+    /// it is produced. The built-in model's answer is only returned, with the
     /// [`InferenceApiObserver`] recorded during it.
     ///
     /// Chat Template Boundary (§16): the first turn sends
@@ -247,14 +333,15 @@ impl ChatSession {
     /// ChatMessages` or invoke Runtime's `tokenize_prompt_input` chat
     /// templating path.
     ///
-    /// Every branch executes through `self.chat` -- this chat session's one
+    /// Every branch executes through this chat session's one
     /// persistent Runtime, Model Instance, and `InferenceSessionId` -- so
     /// two turns of the same `ChatSession` share Runtime session identity
     /// (task 8.3), rather than each turn building and tearing down its own.
     pub fn turn(
         &mut self,
         user_line: &str,
-    ) -> Result<(String, InferenceApiObserver), CliBoundaryError> {
+        write: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    ) -> Result<Turn, CliBoundaryError> {
         if self.cancelled {
             return Err(CliBoundaryError::CliRuntimeRequestFailed(
                 InferenceApiError::GenerationCancelled,
@@ -262,41 +349,36 @@ impl ChatSession {
         }
         self.next_turn += 1;
 
-        let (reply, observer) = if self.transcript.is_empty() {
-            let generated = self
-                .chat
-                .turn(user_line, DEFAULT_MAX_NEW_TOKENS)
-                .map_err(|error| {
+        let mut messages: Vec<ChatMessage> = self
+            .transcript
+            .iter()
+            .map(|(role, text)| ChatMessage::new(role.clone(), text.clone()))
+            .collect();
+        messages.push(ChatMessage::new("user", user_line));
+        let turn = match &mut self.model {
+            ChatModel::BuiltIn(chat) => {
+                let prompt = if self.transcript.is_empty() {
+                    user_line.to_string()
+                } else {
+                    CliChatTemplateFormatter.format(&messages)?
+                };
+                let generated = chat.turn(&prompt, self.max_tokens).map_err(|error| {
                     CliBoundaryError::CliRuntimeRequestFailed(
                         first_native_runtime_error_to_api_error(error),
                     )
                 })?;
-            (generated.text, generated.observer)
-        } else {
-            let mut messages: Vec<ChatMessage> = self
-                .transcript
-                .iter()
-                .map(|(role, text)| ChatMessage::new(role.clone(), text.clone()))
-                .collect();
-            messages.push(ChatMessage::new("user", user_line));
-            let formatter = CliChatTemplateFormatter;
-            let rendered = formatter.format(&messages)?;
-            let generated = self
-                .chat
-                .turn(&rendered, DEFAULT_MAX_NEW_TOKENS)
-                .map_err(|error| {
-                    CliBoundaryError::CliRuntimeRequestFailed(
-                        first_native_runtime_error_to_api_error(error),
-                    )
-                })?;
-            (generated.text, generated.observer)
+                Turn::BuiltIn(generated.text, generated.observer)
+            }
+            ChatModel::Checkpoint(checkpoint) => {
+                Turn::Checkpoint(checkpoint.answer_chat(messages, self.max_tokens, write)?)
+            }
         };
 
         self.transcript
             .push(("user".to_string(), user_line.to_string()));
         self.transcript
-            .push(("assistant".to_string(), reply.clone()));
-        Ok((reply, observer))
+            .push(("assistant".to_string(), turn.text().to_string()));
+        Ok(turn)
     }
 
     /// CLI-owned transcript, never sent to Runtime as a whole.
@@ -321,21 +403,42 @@ impl ChatSession {
     /// returns to the caller (see `commands::cmd_chat`'s "cancel" REPL
     /// command for the user-facing entry point).
     pub fn cancel(&mut self) -> Result<(), CliBoundaryError> {
-        self.chat.cancel().map_err(|error| {
-            CliBoundaryError::CliRuntimeRequestFailed(first_native_runtime_error_to_api_error(
-                error,
-            ))
-        })?;
+        // No generation of a checkpoint is running between two turns.
+        if let ChatModel::BuiltIn(chat) = &mut self.model {
+            chat.cancel().map_err(|error| {
+                CliBoundaryError::CliRuntimeRequestFailed(first_native_runtime_error_to_api_error(
+                    error,
+                ))
+            })?;
+        }
         self.cancelled = true;
         Ok(())
     }
 
     pub fn close(self) -> Result<(), CliBoundaryError> {
-        self.chat.close().map_err(|error| {
-            CliBoundaryError::CliRuntimeRequestFailed(first_native_runtime_error_to_api_error(
-                error,
-            ))
-        })
+        match self.model {
+            ChatModel::BuiltIn(chat) => chat.close().map_err(|error| {
+                CliBoundaryError::CliRuntimeRequestFailed(first_native_runtime_error_to_api_error(
+                    error,
+                ))
+            }),
+            ChatModel::Checkpoint(checkpoint) => checkpoint.unload(),
+        }
+    }
+}
+
+/// The answer of one [`ChatSession::turn`].
+pub enum Turn {
+    BuiltIn(String, InferenceApiObserver),
+    Checkpoint(Answer),
+}
+
+impl Turn {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::BuiltIn(text, _) => text,
+            Self::Checkpoint(answer) => &answer.text,
+        }
     }
 }
 
@@ -485,8 +588,11 @@ mod tests {
     #[test]
     fn chat_session_keeps_transcript_cli_side_and_reuses_one_runtime_session() {
         let model_ref = ModelRef::new("qwen-test").unwrap();
-        let mut chat = ChatSession::open(&model_ref).unwrap();
-        let (reply, observer) = chat.turn("first line").unwrap();
+        let mut chat = ChatSession::open(Model::BuiltIn(model_ref), None).unwrap();
+        let Turn::BuiltIn(reply, observer) = chat.turn("first line", &mut |_| Ok(())).unwrap()
+        else {
+            panic!("expected an answer of the built-in model");
+        };
         assert!(!reply.is_empty());
         assert!(!observer.observations().is_empty());
         assert_eq!(chat.transcript().len(), 2);
@@ -503,10 +609,11 @@ mod tests {
     #[test]
     fn chat_session_turns_share_the_same_runtime_session_identifier() {
         let model_ref = ModelRef::new("qwen-test").unwrap();
-        let mut chat = ChatSession::open(&model_ref).unwrap();
-        let session_id_before = chat.session_id().clone();
-        chat.turn("first line").unwrap();
-        assert_eq!(chat.session_id(), &session_id_before);
+        let mut chat = ChatSession::open(Model::BuiltIn(model_ref), None).unwrap();
+        let session_id_before = chat.session_id().cloned();
+        assert!(session_id_before.is_some());
+        chat.turn("first line", &mut |_| Ok(())).unwrap();
+        assert_eq!(chat.session_id(), session_id_before.as_ref());
         chat.close().unwrap();
     }
 
@@ -518,7 +625,7 @@ mod tests {
         // closed here already instead of producing a session whose first
         // turn is guaranteed to fail.
         let model_ref = ModelRef::new("different-model").unwrap();
-        let Err(error) = ChatSession::open(&model_ref) else {
+        let Err(error) = ChatSession::open(Model::BuiltIn(model_ref), None) else {
             panic!("expected an unknown model ref to fail ChatSession::open");
         };
         assert!(matches!(
@@ -587,9 +694,11 @@ mod tests {
     #[test]
     fn chat_session_cancel_calls_runtime_cancellation_and_session_becomes_unusable() {
         let model_ref = ModelRef::new("qwen-test").unwrap();
-        let mut chat = ChatSession::open(&model_ref).unwrap();
+        let mut chat = ChatSession::open(Model::BuiltIn(model_ref), None).unwrap();
         chat.cancel().unwrap();
-        let error = chat.turn("after cancel").unwrap_err();
+        let Err(error) = chat.turn("after cancel", &mut |_| Ok(())) else {
+            panic!("expected a cancelled session to refuse a turn");
+        };
         assert!(error.runtime_category().is_some());
     }
 
@@ -610,5 +719,17 @@ mod tests {
             boundary_error,
             CliBoundaryError::CliRuntimeRequestFailed(_)
         ));
+    }
+
+    /// §23/§29 "Add local model file tests": a bare alias-like string is
+    /// never mistaken for a local path, but any string containing a path
+    /// separator or a leading `.` is.
+    #[test]
+    fn resolve_local_model_path_only_matches_path_like_input() {
+        assert!(resolve_local_model_path("qwen-small").is_none());
+        assert!(resolve_local_model_path("cpu-default").is_none());
+        assert!(resolve_local_model_path("./model.bin").is_some());
+        assert!(resolve_local_model_path("models/model.bin").is_some());
+        assert!(resolve_local_model_path("models\\model.bin").is_some());
     }
 }
