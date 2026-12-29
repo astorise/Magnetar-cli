@@ -11,4 +11,4 @@ cargo test --all-targets --all-features
 
 ## Updating Magnetar
 
-Move these together, in one change: every `rev` of `Cargo.toml` (those of Magnetar are all the same commit, and its modules are at the commits of its `repositories.lock`), and `fixtures/qwen-real.component.wasm*`, copied from `magnetar-runtime/fixtures` of that commit. The Runtime accepts one Qwen Component, by digest.
+Move these together, in one change: every `rev` of `Cargo.toml` (those of Magnetar are all the same commit, and its modules are at the commits of its `repositories.lock`), and `fixtures/qwen-real.component.wasm*`, copied from `magnetar-runtime/fixtures/components` of that commit. The Runtime accepts one Qwen Component, by digest.
